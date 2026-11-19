@@ -1,7 +1,7 @@
 {
   "name": "last-prompt-title",
-  "version": "0.4.0",
-  "description": "Titles each session from the latest user prompt: cut for the CLI, model-written for the sidebar.",
+  "version": "0.5.0",
+  "description": "Titles each session from the latest user prompt: cut for the CLI, model-written for the sidebar; stops once you rename it by hand.",
   "author": {
     "name": "zhangbubu",
     "url": "https://github.com/zhangbububu"

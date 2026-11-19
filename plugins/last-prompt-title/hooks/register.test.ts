@@ -1,4 +1,6 @@
+import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
+import { APP_TITLE_WINDOW_MS, asRecord, remember, renamedByHand } from './record'
 import { titleFrom, titleFromReply, titleRequest } from './title'
 
 describe('titleFrom', () => {
@@ -126,5 +128,136 @@ describe('classic.UserPromptSubmit', () => {
     const slash = await $.classic.UserPromptSubmit({ prompt: '/reload-plugins', source: 'user' })
     expect(injected.sessionTitle).toBeUndefined()
     expect(slash.sessionTitle).toBeUndefined()
+  })
+})
+
+describe('record', () => {
+  test('a title the plugin did not write counts as a rename by hand once the app window has passed', () => {
+    const record = remember(remember({ ours: [], since: 0 }, 'cut'), 'Model title')
+    expect(renamedByHand(record, 'Model title', APP_TITLE_WINDOW_MS)).toBe(false)
+    expect(renamedByHand(record, 'cut', APP_TITLE_WINDOW_MS)).toBe(false)
+    expect(renamedByHand(record, 'My name', APP_TITLE_WINDOW_MS - 1)).toBe(false)
+    expect(renamedByHand(record, 'My name', APP_TITLE_WINDOW_MS)).toBe(true)
+    expect(renamedByHand(record, undefined, APP_TITLE_WINDOW_MS)).toBe(false)
+    expect(renamedByHand({ ours: [], since: 0 }, 'My name', APP_TITLE_WINDOW_MS)).toBe(false)
+  })
+
+  test('keeps the newest few titles and reads back only a well-formed record', () => {
+    let record = { ours: [] as string[], since: 0 }
+    for (const title of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'b']) record = remember(record, title)
+    expect(record.ours).toEqual(['c', 'd', 'e', 'f', 'g', 'b'])
+    expect(asRecord({ ours: ['a'], since: 1, manual: true })).toEqual({ ours: ['a'], since: 1, manual: true })
+    expect(asRecord({ ours: 'a', since: 1 })).toBeUndefined()
+    expect(asRecord(undefined)).toBeUndefined()
+  })
+})
+
+const USAGE = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+const SESSION = 'session-1'
+
+/** A desktop session beneath the plugin: a sidebar title that get_session reads and set_session_title writes. */
+function desktop(on: On, options: { store?: Record<string, unknown>; replyAfterMs?: number } = {}) {
+  const clock = mock.clock(on)
+  mock.store(on, options.store)
+  on('session.id', () => ({ value: SESSION }))
+  on('classic.UserPromptSubmit', () => ({}))
+  let replies = 0
+  on('model.complete', async () => {
+    const text = `Title ${++replies}`
+    if (options.replyAfterMs !== undefined) await clock.sleep(options.replyAfterMs)
+    return { value: { isAnswered: true, text, usage: USAGE } }
+  })
+  const sidebar = { title: 'New session', sets: [] as string[] }
+  on('mcp.call', async (_$, e) => {
+    if (e.tool === 'set_session_title') {
+      sidebar.title = String(e.args.title)
+      sidebar.sets.push(sidebar.title)
+    }
+    const text = e.tool === 'get_session' ? JSON.stringify({ sessionId: 'local_1', title: sidebar.title }) : ''
+    return { value: { content: [{ type: 'text', text }], isError: false } }
+  })
+  return { clock, sidebar }
+}
+
+describe('a rename by hand', () => {
+  test('stops the plugin from retitling the session', async ($, on) => {
+    const { clock, sidebar } = desktop(on)
+    await $.classic.UserPromptSubmit({ prompt: 'add dark mode', source: 'user' })
+    await clock.settle()
+    expect(sidebar.title).toBe('Title 1')
+
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    sidebar.title = 'My name'
+    const second = await $.classic.UserPromptSubmit({ prompt: 'now fix the login bug', source: 'user' })
+    const third = await $.classic.UserPromptSubmit({ prompt: 'and the logout one', source: 'user' })
+    await clock.settle()
+
+    expect(second.sessionTitle).toBeUndefined()
+    expect(third.sessionTitle).toBeUndefined()
+    expect(sidebar.title).toBe('My name')
+    expect(sidebar.sets).toEqual(['Title 1'])
+  })
+
+  test('is not mistaken for the title the desktop app lands itself after the first prompt', async ($, on) => {
+    const { clock, sidebar } = desktop(on)
+    await $.classic.UserPromptSubmit({ prompt: 'add dark mode', source: 'user' })
+    await clock.settle()
+    await clock.advance(5_000)
+    sidebar.title = 'Dark mode toggle' // the app's own title, landing after the model's
+
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    const second = await $.classic.UserPromptSubmit({ prompt: 'now fix the login bug', source: 'user' })
+    await clock.settle()
+
+    expect(second.sessionTitle).toBe('now fix the login bug')
+    expect(sidebar.title).toBe('Title 2')
+  })
+
+  test('made while the model writes the title keeps the model title out of the sidebar', async ($, on) => {
+    const { clock, sidebar } = desktop(on, { replyAfterMs: 3_000 })
+    await $.classic.UserPromptSubmit({ prompt: 'add dark mode', source: 'user' })
+    await clock.advance(3_000)
+    expect(sidebar.title).toBe('Title 1')
+
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    await $.classic.UserPromptSubmit({ prompt: 'now fix the login bug', source: 'user' })
+    sidebar.title = 'My name'
+    await clock.advance(3_000)
+
+    expect(sidebar.title).toBe('My name')
+    expect(sidebar.sets).toEqual(['Title 1'])
+  })
+
+  test('still holds after a restart', async ($, on) => {
+    const { clock, sidebar } = desktop(on, {
+      store: { [`session:${SESSION}`]: { ours: ['Title 1'], since: 0, manual: true } },
+    })
+    sidebar.title = 'My name'
+    const result = await $.classic.UserPromptSubmit({ prompt: 'now fix the login bug', source: 'user' })
+    await clock.settle()
+
+    expect(result.sessionTitle).toBeUndefined()
+    expect(sidebar.sets).toEqual([])
+  })
+
+  test('is lifted by /auto-title', async ($, on) => {
+    const { clock, sidebar } = desktop(on, {
+      store: { [`session:${SESSION}`]: { ours: ['Title 1'], since: 0, manual: true } },
+    })
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    sidebar.title = 'My name'
+
+    const ran = await $.command.run({
+      command: 'auto-title',
+      args: '',
+      origin: { kind: 'composer' },
+      presentation: { isFullscreen: false, columns: 80 },
+    })
+    const result = await $.classic.UserPromptSubmit({ prompt: 'now fix the login bug', source: 'user' })
+    await clock.settle()
+
+    expect(ran.text).toContain('back on')
+    expect(result.sessionTitle).toBe('now fix the login bug')
+    expect(sidebar.title).toBe('Title 1')
   })
 })
