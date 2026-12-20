@@ -1,3 +1,5 @@
+import { asLog, emptyLog, logPrompt, type PromptLog } from './prompts'
+
 /**
  * How long after a session's first titled prompt the desktop app may still land the title it generates
  * itself. A title the plugin did not write that shows up inside this window is taken as the app's, not
@@ -16,6 +18,8 @@ export type SessionRecord = {
   since: number
   /** Set once someone renamed the session by hand: the plugin leaves its title alone from then on. */
   manual?: true
+  /** The session's prompts the plugin kept; absent in a record written before 0.6.0. */
+  prompts?: PromptLog
 }
 
 /** A record for a session the plugin has not titled yet. */
@@ -26,9 +30,21 @@ export function freshRecord(now: number): SessionRecord {
 /** `value` as a record, if it is one; anything else (an older shape, a damaged store) as undefined. */
 export function asRecord(value: unknown): SessionRecord | undefined {
   if (typeof value !== 'object' || value === null) return undefined
-  const { ours, since, manual } = value as Record<string, unknown>
+  const { ours, since, manual, prompts } = value as Record<string, unknown>
   if (!Array.isArray(ours) || !ours.every(t => typeof t === 'string') || typeof since !== 'number') return undefined
-  return manual === true ? { ours, since, manual } : { ours, since }
+  const log = asLog(prompts)
+  return { ours, since, ...(manual === true ? { manual } : {}), ...(log === undefined ? {} : { prompts: log }) }
+}
+
+/** The record with `prompt` added as the session's latest prompt. */
+export function withPrompt(record: SessionRecord, prompt: string): SessionRecord {
+  return { ...record, prompts: logPrompt(record.prompts ?? emptyLog(), prompt) }
+}
+
+/** The record with its lock cleared, all else kept. */
+export function unlocked(record: SessionRecord): SessionRecord {
+  const { manual: _, ...rest } = record
+  return rest
 }
 
 /** The record with `title` added as the newest title the plugin wrote. */

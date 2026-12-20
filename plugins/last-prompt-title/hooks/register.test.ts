@@ -1,7 +1,11 @@
 import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
-import { APP_TITLE_WINDOW_MS, asRecord, remember, renamedByHand } from './record'
-import { titleFrom, titleFromReply, titleRequest } from './title'
+import { asLog, earlierPrompts, emptyLog, FIRST_KEPT, logPrompt, PROMPT_CHARS_KEPT, RECENT_KEPT } from './prompts'
+import { APP_TITLE_WINDOW_MS, asRecord, remember, renamedByHand, unlocked, withPrompt } from './record'
+import { askFor, recapRequest, titleFrom, titleFromReply, titleModeOf, titleRequest } from './title'
+
+/** The `userConfig` value that brings back the titles from the latest prompt alone. */
+const LATEST = { options: { titleMode: 'latest' } }
 
 describe('titleFrom', () => {
   test('collapses whitespace into one line', () => {
@@ -49,7 +53,7 @@ describe('titleRequest / titleFromReply', () => {
 type Rename = { server: string; tool: string; args: Record<string, unknown> }
 
 describe('classic.UserPromptSubmit', () => {
-  test('cuts the CLI title and asks the model for the sidebar title from the latest prompt', async ($, on) => {
+  test('in latest mode, cuts the CLI title and asks the model for the sidebar title from the latest prompt', LATEST, async ($, on) => {
     const clock = mock.clock(on)
     const asked: string[] = []
     const renames: Rename[] = []
@@ -78,7 +82,7 @@ describe('classic.UserPromptSubmit', () => {
     })
   })
 
-  test('gives a short follow-up the earlier prompts as context', async ($, on) => {
+  test('in latest mode, gives a short follow-up the earlier prompts as context', LATEST, async ($, on) => {
     const clock = mock.clock(on)
     const asked: string[] = []
     on('classic.UserPromptSubmit', () => ({}))
@@ -198,7 +202,7 @@ describe('a rename by hand', () => {
     expect(sidebar.sets).toEqual(['Title 1'])
   })
 
-  test('is not mistaken for the title the desktop app lands itself after the first prompt', async ($, on) => {
+  test('is not mistaken for the title the desktop app lands itself after the first prompt', LATEST, async ($, on) => {
     const { clock, sidebar } = desktop(on)
     await $.classic.UserPromptSubmit({ prompt: 'add dark mode', source: 'user' })
     await clock.settle()
@@ -240,7 +244,7 @@ describe('a rename by hand', () => {
     expect(sidebar.sets).toEqual([])
   })
 
-  test('is lifted by /auto-title', async ($, on) => {
+  test('is lifted by /auto-title', LATEST, async ($, on) => {
     const { clock, sidebar } = desktop(on, {
       store: { [`session:${SESSION}`]: { ours: ['Title 1'], since: 0, manual: true } },
     })
@@ -259,5 +263,235 @@ describe('a rename by hand', () => {
     expect(ran.text).toContain('back on')
     expect(result.sessionTitle).toBe('now fix the login bug')
     expect(sidebar.title).toBe('Title 1')
+  })
+})
+
+describe('prompt log', () => {
+  test('keeps the first prompts and the newest ones, each on one line and cut, and counts the rest', () => {
+    let log = emptyLog()
+    for (let i = 1; i <= 12; i++) log = logPrompt(log, `p${i}\n  more`)
+    expect(log.first).toEqual(['p1 more', 'p2 more', 'p3 more'])
+    expect(log.recent).toEqual(['p8 more', 'p9 more', 'p10 more', 'p11 more', 'p12 more'])
+    expect(log.count).toBe(12)
+    expect(log.first.length).toBe(FIRST_KEPT)
+    expect(log.recent.length).toBe(RECENT_KEPT)
+    expect(logPrompt(emptyLog(), 'a'.repeat(2000)).first[0]?.length).toBe(PROMPT_CHARS_KEPT)
+  })
+
+  test('hands back the prompts before the latest one, and how many were dropped between', () => {
+    let log = emptyLog()
+    for (const p of ['a', 'b']) log = logPrompt(log, p)
+    expect(earlierPrompts(log)).toEqual({ first: ['a'], omitted: 0, recent: [] })
+    for (const p of ['c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']) log = logPrompt(log, p)
+    expect(earlierPrompts(log)).toEqual({ first: ['a', 'b', 'c'], omitted: 2, recent: ['f', 'g', 'h', 'i'] })
+  })
+
+  test('reads back only a well-formed log', () => {
+    expect(asLog({ first: ['a'], recent: [], count: 1 })).toEqual({ first: ['a'], recent: [], count: 1 })
+    expect(asLog({ first: 'a', recent: [], count: 1 })).toBeUndefined()
+    expect(asLog({ first: [], recent: [1], count: 1 })).toBeUndefined()
+  })
+
+  test('rides in the session record, through a lock and its lifting', () => {
+    const record = withPrompt({ ours: ['t'], since: 0, manual: true }, 'add dark mode')
+    expect(asRecord(record)).toEqual({ ours: ['t'], since: 0, manual: true, prompts: { first: ['add dark mode'], recent: [], count: 1 } })
+    expect(asRecord({ ours: [], since: 0, prompts: 'x' })).toEqual({ ours: [], since: 0 })
+    expect(unlocked(record)).toEqual({ ours: ['t'], since: 0, prompts: { first: ['add dark mode'], recent: [], count: 1 } })
+  })
+})
+
+describe('recapRequest', () => {
+  test('lays out the current title, the first prompts, the gap, the newer ones and the latest', () => {
+    const { prompt } = recapRequest('解释\n这个', { first: ['add dark\n mode'], omitted: 3, recent: ['fix login'] }, 'Dark mode')
+    expect(prompt).toBe(
+      '<current-title>\nDark mode\n</current-title>\n' +
+        '<prompt>\nadd dark mode\n</prompt>\n' +
+        '<omitted messages="3"/>\n' +
+        '<prompt>\nfix login\n</prompt>\n' +
+        '<latest>\n解释\n这个\n</latest>',
+    )
+    expect(recapRequest('fix it', { first: [], omitted: 0, recent: [] }).prompt).toBe('<latest>\nfix it\n</latest>')
+  })
+
+  test('asks for a recap that keeps the goal in view, with concrete subjects', () => {
+    const { system } = recapRequest('fix it', { first: [], omitted: 0, recent: [] })
+    expect(system).toContain('recap')
+    expect(system).toContain('overall goal')
+    expect(system).toContain('concrete subjects')
+    expect(system).toContain('代码解释')
+    expect(system).toContain('at most one arrow')
+    expect(system).toContain('at most 9 words') // 9 words fit the 60-character cap; 12 often did not
+  })
+
+  test('recap is the default mode; latest is the only other one', () => {
+    expect(titleModeOf(undefined)).toBe('recap')
+    expect(titleModeOf('nonsense')).toBe('recap')
+    expect(titleModeOf('latest')).toBe('latest')
+    const earlier = { first: ['a'], omitted: 0, recent: ['b'] }
+    expect(askFor('latest', 'c', earlier)).toEqual(titleRequest('c', ['a', 'b']))
+    expect(askFor('recap', 'c', earlier, 'T')).toEqual(recapRequest('c', earlier, 'T'))
+  })
+})
+
+/** A desktop session whose model call records what it was asked. */
+function recapDesktop(on: On, options: { store?: Record<string, unknown>; answer?: boolean } = {}) {
+  const clock = mock.clock(on)
+  mock.store(on, options.store)
+  on('session.id', () => ({ value: SESSION }))
+  on('classic.UserPromptSubmit', () => ({}))
+  const asked: string[] = []
+  on('model.complete', async (_$, e) => {
+    asked.push(e.prompt)
+    if (options.answer === false) return { value: { isAnswered: false, reason: 'empty-reply', usage: USAGE } }
+    return { value: { isAnswered: true, text: `Recap ${asked.length}`, usage: USAGE } }
+  })
+  const sidebar = { title: 'New session', sets: [] as string[] }
+  on('mcp.call', async (_$, e) => {
+    if (e.tool === 'set_session_title') {
+      sidebar.title = String(e.args.title)
+      sidebar.sets.push(sidebar.title)
+    }
+    const text = e.tool === 'get_session' ? JSON.stringify({ sessionId: 'local_1', title: sidebar.title }) : ''
+    return { value: { content: [{ type: 'text', text }], isError: false } }
+  })
+  return { clock, sidebar, asked }
+}
+
+describe('recap mode', () => {
+  test('asks for a recap of the first prompts, the newer ones and the latest, with the current title', async ($, on) => {
+    const { clock, sidebar, asked } = recapDesktop(on)
+    const prompts = ['把插件列出来', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8', 'p9', '改成 recap']
+    for (const prompt of prompts) {
+      await $.classic.UserPromptSubmit({ prompt, source: 'user' })
+      await clock.settle()
+    }
+
+    expect(asked.at(-1)).toBe(
+      recapRequest('改成 recap', { first: ['把插件列出来', 'p2', 'p3'], omitted: 2, recent: ['p6', 'p7', 'p8', 'p9'] }, 'Recap 9').prompt,
+    )
+    expect(sidebar.title).toBe('Recap 10')
+  })
+
+  test('cuts the first prompt for the CLI, then keeps the session title there until the next recap lands', async ($, on) => {
+    const { clock } = recapDesktop(on)
+    const first = await $.classic.UserPromptSubmit({ prompt: 'add a dark mode toggle', source: 'user' })
+    await clock.settle()
+    const second = await $.classic.UserPromptSubmit({ prompt: '解释', source: 'user' })
+
+    expect(first.sessionTitle).toBe('add a dark mode toggle')
+    expect(second.sessionTitle).toBe('Recap 1')
+  })
+
+  test('keeps the session title in the sidebar when the model gives no recap', async ($, on) => {
+    const { clock, sidebar } = recapDesktop(on, { answer: false })
+    await $.classic.UserPromptSubmit({ prompt: 'add a dark mode toggle', source: 'user' })
+    await clock.settle()
+    await $.classic.UserPromptSubmit({ prompt: 'now the login bug', source: 'user' })
+    await clock.settle()
+
+    expect(sidebar.title).toBe('add a dark mode toggle')
+  })
+
+  test('remembers the prompts across a restart', async ($, on) => {
+    const prompts = { first: ['add dark mode'], recent: [], count: 1 }
+    const { clock, sidebar, asked } = recapDesktop(on, { store: { [`session:${SESSION}`]: { ours: ['Dark mode'], since: 0, prompts } } })
+    sidebar.title = 'Dark mode'
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    await $.classic.UserPromptSubmit({ prompt: '解释', source: 'user' })
+    await clock.settle()
+
+    expect(asked.at(-1)).toBe(recapRequest('解释', { first: ['add dark mode'], omitted: 0, recent: [] }, 'Dark mode').prompt)
+  })
+
+  test('keeps logging prompts while renamed by hand, so /auto-title recaps them all', async ($, on) => {
+    const { clock, sidebar, asked } = recapDesktop(on)
+    await $.classic.UserPromptSubmit({ prompt: 'add dark mode', source: 'user' })
+    await clock.settle()
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    sidebar.title = 'My name'
+    await $.classic.UserPromptSubmit({ prompt: 'now fix the login bug', source: 'user' })
+    await clock.settle()
+    expect(asked.length).toBe(1) // a locked session costs no model call
+    expect(sidebar.title).toBe('My name')
+
+    await $.command.run({
+      command: 'auto-title',
+      args: '',
+      origin: { kind: 'composer' },
+      presentation: { isFullscreen: false, columns: 80 },
+    })
+    await $.classic.UserPromptSubmit({ prompt: 'and logout', source: 'user' })
+    await clock.settle()
+
+    expect(asked.at(-1)).toBe(
+      recapRequest('and logout', { first: ['add dark mode', 'now fix the login bug'], omitted: 0, recent: [] }, 'My name').prompt,
+    )
+    expect(sidebar.title).toBe('Recap 2')
+  })
+})
+
+describe('latest mode', () => {
+  test('takes the earlier prompts from the store after a restart', LATEST, async ($, on) => {
+    const prompts = { first: ['mgr.start 是什么'], recent: [], count: 1 }
+    const { clock, sidebar, asked } = recapDesktop(on, { store: { [`session:${SESSION}`]: { ours: ['T'], since: 0, prompts } } })
+    sidebar.title = 'T'
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    const result = await $.classic.UserPromptSubmit({ prompt: '解释', source: 'user' })
+    await clock.settle()
+
+    expect(result.sessionTitle).toBe('解释')
+    expect(asked.at(-1)).toBe(titleRequest('解释', ['mgr.start 是什么']).prompt)
+  })
+})
+
+describe('a prompt sent while the plugin reads the sidebar', () => {
+  test('stays in the log when the app title is adopted meanwhile', async ($, on) => {
+    const clock = mock.clock(on)
+    mock.store(on)
+    on('session.id', () => ({ value: SESSION }))
+    on('classic.UserPromptSubmit', () => ({}))
+    const asked: string[] = []
+    on('model.complete', async (_$, e) => {
+      asked.push(e.prompt)
+      return { value: { isAnswered: true, text: `Recap ${asked.length}`, usage: USAGE } }
+    })
+    const sidebar = { title: 'New session', slow: false }
+    on('mcp.call', async (_$, e) => {
+      if (e.tool === 'set_session_title') sidebar.title = String(e.args.title)
+      if (e.tool === 'get_session' && sidebar.slow) await clock.sleep(1_000)
+      const text = e.tool === 'get_session' ? JSON.stringify({ sessionId: 'local_1', title: sidebar.title }) : ''
+      return { value: { content: [{ type: 'text', text }], isError: false } }
+    })
+
+    await $.classic.UserPromptSubmit({ prompt: 'p1', source: 'user' })
+    await clock.settle()
+    sidebar.title = 'App title' // the desktop app lands its own title
+    sidebar.slow = true
+    await clock.advance(APP_TITLE_WINDOW_MS) // the plugin starts reading the sidebar to adopt it
+    const second = $.classic.UserPromptSubmit({ prompt: 'p2', source: 'user' })
+    await clock.advance(1_000)
+    const p2 = await second
+    sidebar.slow = false
+    await clock.advance(1_000) // lets the read the model's title waits on answer
+    await clock.settle()
+    await $.classic.UserPromptSubmit({ prompt: 'p3', source: 'user' })
+    await clock.settle()
+
+    expect(p2.sessionTitle).toBe('App title') // adopted, not taken for a rename by hand
+    expect(sidebar.title).toBe('Recap 3')
+
+    expect(asked.at(-1)).toBe(recapRequest('p3', { first: ['p1', 'p2'], omitted: 0, recent: [] }, 'Recap 2').prompt)
+  })
+
+  test('a record from before 0.6.0 recaps from the prompts sent since', async ($, on) => {
+    const { clock, sidebar, asked } = recapDesktop(on, { store: { [`session:${SESSION}`]: { ours: ['Old title'], since: 0 } } })
+    sidebar.title = 'Old title'
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    const result = await $.classic.UserPromptSubmit({ prompt: 'now the login bug', source: 'user' })
+    await clock.settle()
+
+    expect(result.sessionTitle).toBe('Old title')
+    expect(asked.at(-1)).toBe(recapRequest('now the login bug', { first: [], omitted: 0, recent: [] }, 'Old title').prompt)
+    expect(sidebar.title).toBe('Recap 1')
   })
 })
