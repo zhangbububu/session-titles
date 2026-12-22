@@ -1,6 +1,6 @@
 {
   "name": "last-prompt-title",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Titles each session with a recap of your prompts (or from your latest prompt alone, by setting): cut for the CLI, model-written for the sidebar; stops once you rename it by hand.",
   "author": {
     "name": "zhangbubu",

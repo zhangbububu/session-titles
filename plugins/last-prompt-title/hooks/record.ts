@@ -1,4 +1,4 @@
-import { asLog, emptyLog, logPrompt, type PromptLog } from './prompts'
+import { asLog, emptyLog, logPrompt, oneLine, type PromptLog } from './prompts'
 
 /**
  * How long after a session's first titled prompt the desktop app may still land the title it generates
@@ -53,12 +53,23 @@ export function remember(record: SessionRecord, title: string): SessionRecord {
   return { ...record, ours: [...record.ours.filter(t => t !== title), title].slice(-TITLES_KEPT) }
 }
 
+/** A title as it was written: the desktop app hands titles back with their angle brackets escaped. */
+export function unescaped(title: string): string {
+  return title.replaceAll('&lt;', '<').replaceAll('&gt;', '>')
+}
+
+/** Whether the plugin wrote `title`, however the app spells its brackets (it folds full-width ones too). */
+export function isOurs(record: SessionRecord, title: string): boolean {
+  const spelling = (t: string) => oneLine(unescaped(t).normalize('NFKC'))
+  return record.ours.some(ours => spelling(ours) === spelling(title))
+}
+
 /**
  * Whether the session's `current` title was given by hand: the plugin has titled the session, the
  * title is none the plugin wrote, and the window in which the app lands its own title has passed.
  * An unknown title (no sidebar to read) never counts.
  */
 export function renamedByHand(record: SessionRecord, current: string | undefined, now: number): boolean {
-  if (current === undefined || record.ours.length === 0 || record.ours.includes(current)) return false
+  if (current === undefined || record.ours.length === 0 || isOurs(record, current)) return false
   return now - record.since >= APP_TITLE_WINDOW_MS
 }

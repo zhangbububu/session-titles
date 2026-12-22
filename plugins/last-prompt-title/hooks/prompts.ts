@@ -1,3 +1,5 @@
+import { typedPartOfCut } from './typed'
+
 /** How many of a session's first prompts the plugin keeps: they usually say what the session is for. */
 export const FIRST_KEPT = 3
 
@@ -50,11 +52,22 @@ export function earlierPrompts(log: PromptLog): EarlierPrompts {
   return { first: log.first, omitted, recent: log.recent.slice(0, -1) }
 }
 
-/** `value` as a log, if it is one; anything else as undefined. */
+/**
+ * The log without the entries nobody typed, which versions before 0.6.1 kept. Dropping one closes the
+ * ranks, so `first` stays full before `recent` holds any.
+ */
+function typedOnly(log: PromptLog): PromptLog {
+  const kept = [...log.first, ...log.recent]
+  const typed = kept.map(typedPartOfCut).filter(p => p !== '')
+  if (typed.length === kept.length) return { ...log, first: typed.slice(0, log.first.length), recent: typed.slice(log.first.length) }
+  return { first: typed.slice(0, FIRST_KEPT), recent: typed.slice(FIRST_KEPT), count: log.count - (kept.length - typed.length) }
+}
+
+/** `value` as a log of typed prompts, if it is a log; anything else as undefined. */
 export function asLog(value: unknown): PromptLog | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const { first, recent, count } = value as Record<string, unknown>
   const isList = (list: unknown): list is string[] => Array.isArray(list) && list.every(p => typeof p === 'string')
   if (!isList(first) || !isList(recent) || typeof count !== 'number') return undefined
-  return { first, recent, count }
+  return typedOnly({ first, recent, count })
 }

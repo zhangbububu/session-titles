@@ -9,7 +9,7 @@
     {
       "name": "last-prompt-title",
       "description": "Titles each session with a recap of your prompts (or from your latest prompt alone, by setting): cut for the CLI, model-written for the sidebar; stops once you rename it by hand.",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "source": "./plugins/last-prompt-title"
     }
   ]

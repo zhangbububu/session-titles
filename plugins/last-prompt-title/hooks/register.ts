@@ -4,13 +4,16 @@ import {
   APP_TITLE_WINDOW_MS,
   asRecord,
   freshRecord,
+  isOurs,
   remember,
   renamedByHand,
+  unescaped,
   unlocked,
   withPrompt,
   type SessionRecord,
 } from './record'
-import { askFor, titleFrom, titleFromReply, titleModeOf } from './title'
+import { askFor, newestTitle, titleFrom, titleFromReply, titleModeOf } from './title'
+import { typedPart } from './typed'
 
 const SIDEBAR = 'ccd_session_mgmt'
 const SELF = { session_id: 'self' }
@@ -33,7 +36,7 @@ async function sidebarTitle($: EngineInterface): Promise<string | undefined> {
     const text = content.find(block => block.type === 'text')?.text
     const info = structuredContent ?? (text === undefined ? undefined : JSON.parse(text))
     const title = (info as { title?: unknown } | undefined)?.title
-    return typeof title === 'string' ? title : undefined
+    return typeof title === 'string' ? unescaped(title) : undefined
   } catch {
     return undefined
   }
@@ -73,15 +76,20 @@ async function save($: EngineInterface, memory: Memory, record: SessionRecord): 
 
 /**
  * Locks the session when its title was given by hand; true when it is (or already was) locked.
+ * A lock on a title the plugin wrote itself is lifted: before 0.6.1 the plugin took its own title for
+ * a rename by hand when the title held an angle bracket.
  * The record is read again after the sidebar answers: a prompt logged or an app title adopted while
  * it was asked must count, or the save would drop it.
  */
 async function lockedByHand($: EngineInterface, memory: Memory): Promise<boolean> {
-  if ((await load($, memory)).manual) return true
   const current = await sidebarTitle($)
   const now = await $.clock.now()
   const record = await load($, memory)
-  if (record.manual) return true
+  if (record.manual) {
+    if (current === undefined || !isOurs(record, current)) return true
+    await save($, memory, unlocked(record))
+    return false
+  }
   if (!renamedByHand(record, current, now)) return false
   await save($, memory, { ...record, manual: true })
   return true
@@ -92,7 +100,7 @@ async function adoptAppTitle($: EngineInterface, memory: Memory): Promise<void> 
   if ((await load($, memory)).manual) return
   const current = await sidebarTitle($)
   const record = await load($, memory)
-  if (record.manual || current === undefined || record.ours.includes(current)) return
+  if (record.manual || current === undefined || isOurs(record, current)) return
   await save($, memory, remember(record, current))
 }
 
@@ -131,25 +139,26 @@ export const register: Register = (on, options) => {
     const ran = await next(e)
     if (e.source !== undefined && e.source !== 'user') return ran
 
-    const cut = titleFrom(e.prompt)
+    const prompt = typedPart(e.prompt)
+    const cut = titleFrom(prompt)
     if (cut === undefined) return ran
 
     const request = ++latest
-    let ask = askFor(mode, e.prompt)
+    let ask = askFor(mode, prompt)
     let sessionTitle = cut
 
     try {
       // Kept even while the session is locked, so /auto-title retitles it from all of its prompts.
-      const logged = withPrompt(await load($, memory), e.prompt)
+      const logged = withPrompt(await load($, memory), prompt)
       await save($, memory, logged)
-      ask = askFor(mode, e.prompt, earlierPrompts(logged.prompts ?? emptyLog()), logged.ours.at(-1))
+      ask = askFor(mode, prompt, earlierPrompts(logged.prompts ?? emptyLog()), newestTitle(logged.ours))
 
       if (await lockedByHand($, memory)) return ran
 
       const record = await load($, memory)
       const isFirst = record.ours.length === 0
       // A recap names the whole session: until the model's lands, the CLI keeps the title it has.
-      if (mode === 'recap') sessionTitle = record.ours.at(-1) ?? cut
+      if (mode === 'recap') sessionTitle = newestTitle(record.ours) ?? cut
       await save($, memory, remember(record, sessionTitle))
 
       // The desktop app titles a new session itself, a few seconds after its first prompt, and may land

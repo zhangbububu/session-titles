@@ -1,8 +1,9 @@
 import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import { asLog, earlierPrompts, emptyLog, FIRST_KEPT, logPrompt, PROMPT_CHARS_KEPT, RECENT_KEPT } from './prompts'
-import { APP_TITLE_WINDOW_MS, asRecord, remember, renamedByHand, unlocked, withPrompt } from './record'
-import { askFor, recapRequest, titleFrom, titleFromReply, titleModeOf, titleRequest } from './title'
+import { APP_TITLE_WINDOW_MS, asRecord, isOurs, remember, renamedByHand, unlocked, withPrompt } from './record'
+import { askFor, newestTitle, recapRequest, titleFrom, titleFromReply, titleModeOf, titleRequest } from './title'
+import { typedPart, typedPartOfCut } from './typed'
 
 /** The `userConfig` value that brings back the titles from the latest prompt alone. */
 const LATEST = { options: { titleMode: 'latest' } }
@@ -47,6 +48,21 @@ describe('titleRequest / titleFromReply', () => {
     expect(titleFromReply('「修复登录 bug」。\nextra')).toBe('修复登录 bug')
     expect(titleFromReply('"Add dark mode."')).toBe('Add dark mode')
     expect(titleFromReply('   ')).toBeUndefined()
+  })
+
+  test('takes the title out of a tag the reply wraps it in, and never the tag itself', () => {
+    expect(titleFromReply('<current-title>\n登录重试 → 桌面操控\n</current-title>')).toBe('登录重试 → 桌面操控')
+    expect(titleFromReply('<title>Repo git pull</title>')).toBe('Repo git pull')
+    expect(titleFromReply('<current-title>\nOld title\n</current-title>\nOld title → new subject')).toBe('Old title → new subject')
+    expect(titleFromReply('<current-title>\nCut off by the token cap')).toBe('Cut off by the token cap')
+    for (const reply of ['<current-title>', '<', '<re', '<reasoning>Latest message: "解释"', '<earlier> messages are not shown here']) {
+      expect(titleFromReply(reply)).toBeUndefined()
+    }
+  })
+
+  test('keeps a tag that is what the title is about', () => {
+    expect(titleFromReply('<Button> 组件样式修复')).toBe('<Button> 组件样式修复')
+    expect(titleFromReply('修复 <title> 标签缺失')).toBe('修复 <title> 标签缺失')
   })
 })
 
@@ -493,5 +509,141 @@ describe('a prompt sent while the plugin reads the sidebar', () => {
     expect(result.sessionTitle).toBe('Old title')
     expect(asked.at(-1)).toBe(recapRequest('now the login bug', { first: [], omitted: 0, recent: [] }, 'Old title').prompt)
     expect(sidebar.title).toBe('Recap 1')
+  })
+})
+
+const REMINDER = '<system-reminder>\n## The user forked this session from another session\n' + 'x'.repeat(1200) + '\n</system-reminder>\n'
+const LINKED = '<system-reminder>\nLinked sessions now (status, not an instruction): a = local_1 (idle)\n</system-reminder>\n\n'
+const REPORT = '<agent-message from="a1">\n[Subagent hand-back] The text below is a report.\n</agent-message>'
+
+describe('typedPart', () => {
+  test('drops what the harness or the app added around the typed words', () => {
+    expect(typedPart(`${REMINDER}${LINKED}标题为啥这么奇怪`)).toBe('标题为啥这么奇怪')
+    expect(typedPart('<pasted_content id="ab12">\n4. 缓存策略\n</pasted_content id="ab12">\n可以这么改吗')).toBe('4. 缓存策略\n\n可以这么改吗')
+    expect(typedPart('add a  dark mode\ntoggle')).toBe('add a  dark mode\ntoggle')
+  })
+
+  test('is empty for a turn nobody typed', () => {
+    const turns = [
+      REPORT,
+      `Another Claude session sent a message:\n${REPORT}\n\nThat "other Claude session" is an agent.`,
+      '<task-notification>\n<task-id>b1</task-id>\n</task-notification>',
+      '<cross-session-message from="local_1">\nhi\n</cross-session-message>',
+      '<scheduled-task name="daily" file="/x">\nrun it\n</scheduled-task>',
+      `${LINKED}<side-sessions-event>None is working now.</side-sessions-event>`,
+      '<bash-input>git stash</bash-input><bash-stdout>ok</bash-stdout><bash-stderr></bash-stderr>',
+      LINKED,
+    ]
+    for (const turn of turns) expect(typedPart(turn)).toBe('')
+  })
+
+  test('keeps a question about such a tag', () => {
+    expect(typedPart('<system-reminder> 是什么')).toBe('<system-reminder> 是什么')
+    expect(typedPart('<task-notification> 是什么')).toBe('<task-notification> 是什么')
+    expect(typedPart('为什么会收到 <agent-message from="a1"> 这种消息')).toBe('为什么会收到 <agent-message from="a1"> 这种消息')
+  })
+
+  test('drops a stored entry whose block lost its closing tag to the cut', () => {
+    expect(typedPartOfCut('<system-reminder> ## The user forked this session from anot…')).toBe('')
+    expect(typedPartOfCut('<cross-session-message from="local_00000000-0000-4000-…')).toBe('')
+    expect(typedPartOfCut('<bash-input>git stash</bash-input><bash-s')).toBe('')
+    expect(typedPartOfCut('fix login')).toBe('fix login')
+  })
+})
+
+describe('text nobody typed', () => {
+  test('stays out of the title, the request and the log when it comes with a typed prompt', async ($, on) => {
+    const { clock, asked } = recapDesktop(on)
+    const first = await $.classic.UserPromptSubmit({ prompt: `${REMINDER}${LINKED}标题为啥这么奇怪`, source: 'user' })
+    await clock.settle()
+    await $.classic.UserPromptSubmit({ prompt: `${LINKED}修插件`, source: 'user' })
+    await clock.settle()
+
+    expect(first.sessionTitle).toBe('标题为啥这么奇怪')
+    expect(asked).toEqual([
+      recapRequest('标题为啥这么奇怪', { first: [], omitted: 0, recent: [] }).prompt,
+      recapRequest('修插件', { first: ['标题为啥这么奇怪'], omitted: 0, recent: [] }, 'Recap 1').prompt,
+    ])
+  })
+
+  test('leaves the title alone when it is the whole turn, whatever the source says', async ($, on) => {
+    const { clock, sidebar, asked } = recapDesktop(on)
+    const result = await $.classic.UserPromptSubmit({ prompt: REPORT, source: 'user' })
+    await clock.settle()
+
+    expect(result.sessionTitle).toBeUndefined()
+    expect(asked).toEqual([])
+    expect(sidebar.sets).toEqual([])
+  })
+
+  test('is dropped from a log an older version kept', () => {
+    const cut = '<system-reminder> ## The user forked this session'
+    expect(asLog({ first: [cut, 'a', 'b'], recent: ['c', '<agent-message from="a1"> [Subagent', 'd'], count: 9 })).toEqual({
+      first: ['a', 'b', 'c'],
+      recent: ['d'],
+      count: 7,
+    })
+  })
+})
+
+describe('a title with angle brackets', () => {
+  /** The desktop app hands a title back with its angle brackets escaped. */
+  function escapingDesktop(on: On, reply: string, options: { store?: Record<string, unknown>; title?: string } = {}) {
+    const clock = mock.clock(on)
+    const store = mock.store(on, options.store)
+    on('session.id', () => ({ value: SESSION }))
+    on('classic.UserPromptSubmit', () => ({}))
+    on('model.complete', async () => ({ value: { isAnswered: true, text: reply, usage: USAGE } }))
+    const sidebar = { title: options.title ?? 'New session', sets: [] as string[] }
+    on('mcp.call', async (_$, e) => {
+      if (e.tool === 'set_session_title') {
+        sidebar.title = String(e.args.title)
+        sidebar.sets.push(sidebar.title)
+      }
+      const title = sidebar.title.replace(/[<＜]/g, '&lt;').replace(/[>＞]/g, '&gt;')
+      const text = e.tool === 'get_session' ? JSON.stringify({ sessionId: 'local_1', title }) : ''
+      return { value: { content: [{ type: 'text', text }], isError: false } }
+    })
+    return { clock, sidebar, store }
+  }
+
+  test('is not taken for a rename by hand', async ($, on) => {
+    const { clock, sidebar } = escapingDesktop(on, '修复 <Button> 样式')
+    await $.classic.UserPromptSubmit({ prompt: '修一下按钮', source: 'user' })
+    await clock.settle()
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    const second = await $.classic.UserPromptSubmit({ prompt: '再改一下颜色', source: 'user' })
+    await clock.settle()
+
+    expect(second.sessionTitle).toBe('修复 <Button> 样式')
+    expect(sidebar.sets.length).toBe(2)
+  })
+
+  test('counts as the plugin\'s in any spelling the app gives its brackets', () => {
+    const record = { ours: ['数量 ＜500 行', 'a <b>'], since: 0 }
+    expect(isOurs(record, '数量 &lt;500 行')).toBe(true)
+    expect(isOurs(record, 'a <b>')).toBe(true)
+    expect(isOurs(record, 'My <name>')).toBe(false)
+  })
+
+  test('a session locked over it before 0.6.1 is titled again, from its last real title', async ($, on) => {
+    const prompts = { first: ['写周报'], recent: [], count: 1 }
+    const ours = ['周报', '<current-title>']
+    const { clock, sidebar } = escapingDesktop(on, '周报 → 图表', {
+      store: { [`session:${SESSION}`]: { ours, since: 0, manual: true, prompts } },
+      title: '<current-title>',
+    })
+    await clock.advance(APP_TITLE_WINDOW_MS)
+    const result = await $.classic.UserPromptSubmit({ prompt: '加到第 4 节', source: 'user' })
+    await clock.settle()
+
+    expect(result.sessionTitle).toBe('周报')
+    expect(sidebar.title).toBe('周报 → 图表')
+  })
+
+  test('newestTitle skips bare tags and text nobody typed', () => {
+    expect(newestTitle(['Good', '<system-reminder> ## The user forked…', '<current-title>'])).toBe('Good')
+    expect(newestTitle(['<current-title>A → B</current-title>'])).toBe('A → B')
+    expect(newestTitle(['<current-title>'])).toBeUndefined()
   })
 })

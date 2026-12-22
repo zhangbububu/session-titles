@@ -1,4 +1,5 @@
 import { oneLine, type EarlierPrompts } from './prompts'
+import { typedPartOfCut } from './typed'
 
 const MAX_LENGTH = 60
 const MAX_PROMPT_CHARS = 1000
@@ -34,7 +35,7 @@ const SYSTEM =
   'Never reply with a generic label that could title any session, such as "代码解释", "代码分析", "问题咨询", ' +
   '"Code explanation", "Bug fix" or "Question". ' +
   'Reply with the title only: at most 8 words, or about 20 characters in Chinese (code identifiers may stay whole), ' +
-  'in the language of the latest message, no quotes, no trailing punctuation.'
+  'in the language of the latest message, no quotes, no tags, no trailing punctuation.'
 
 /** The completion that asks a model to title a session from the user's latest prompt and the few before it. */
 export function titleRequest(prompt: string, earlier: readonly string[] = []): TitleAsk {
@@ -61,7 +62,7 @@ const RECAP_SYSTEM =
   'Never reply with a generic label that could title any session, such as "代码解释", "代码分析", "问题咨询", ' +
   '"Code explanation", "Bug fix" or "Question". ' +
   'Reply with the title only: at most 9 words, or about 30 characters in Chinese (code identifiers may stay whole), ' +
-  'in the language most of the user\'s messages are in, no quotes, no trailing punctuation.'
+  'in the language most of the user\'s messages are in, no quotes, no tags, no trailing punctuation.'
 
 /**
  * The completion that asks a model to title a session with a recap of its prompts: the first ones,
@@ -87,8 +88,40 @@ export function askFor(mode: TitleMode, prompt: string, earlier = NO_EARLIER, cu
   return titleRequest(prompt, [...earlier.first, ...earlier.recent])
 }
 
-/** A model's reply as a title: its first line without wrapping quotes or trailing punctuation. */
-export function titleFromReply(reply: string): string | undefined {
-  const line = reply.trim().split('\n')[0] ?? ''
+/** A block a reply may open with: a tag of the request it echoes, or reasoning. The end of the reply closes it too. */
+const LEADING_BLOCK =
+  /^<(current-title|title|prompt|latest|message|earlier|omitted|reasoning|thinking)(?:\s[^>]*)?>([\s\S]*?)(?:<\/\1>|$)/
+
+/** The tags a model wraps its answer in; what the other blocks hold is never a title. */
+const ANSWER_TAGS: readonly string[] = ['current-title', 'title']
+
+/** The first line of `text` without wrapping quotes or trailing punctuation; a tag cut off mid-name is no title. */
+function cleanLine(text: string): string | undefined {
+  const line = text.trim().split('\n')[0] ?? ''
+  if (/^<[\w-]*$/.test(line)) return undefined
   return titleFrom(line.replace(/^["'“‘「《\s]+|["'”’」》。.!！?？\s]+$/g, ''))
+}
+
+/**
+ * A model's reply as a title, or undefined if it holds none. The title is what follows any blocks the
+ * reply opens with, else what the reply wrapped in a title tag.
+ */
+export function titleFromReply(reply: string): string | undefined {
+  let rest = reply.trim()
+  let wrapped = ''
+  for (let block = LEADING_BLOCK.exec(rest); block !== null; block = LEADING_BLOCK.exec(rest)) {
+    if (ANSWER_TAGS.includes(block[1] ?? '')) wrapped = block[2] ?? ''
+    rest = rest.slice(block[0].length).trim()
+  }
+  return cleanLine(rest) ?? cleanLine(wrapped)
+}
+
+/** The newest of `titles` that is one: versions before 0.6.1 also wrote bare tags and text nobody typed. */
+export function newestTitle(titles: readonly string[]): string | undefined {
+  for (const title of titles.toReversed()) {
+    const typed = typedPartOfCut(title)
+    const text = typed.startsWith('<') ? titleFromReply(typed) : typed
+    if (text !== undefined && text !== '') return text
+  }
+  return undefined
 }
